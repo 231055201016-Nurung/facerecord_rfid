@@ -1,245 +1,275 @@
-<!DOCTYPE html>
-<html lang="id">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Multi-Factor Attendance System</title>
-    <!-- Menggunakan CDN face-api.js versi terstabil -->
-    <script defer src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+/*
+Tahap 1: Inisialisasi, Kamera, FaceAPI, RFID, Voice
+Tahap 2: Face Recognition + Liveness
+Tahap 3: Validasi RFID ↔ Wajah + Simpan Absensi
+*/
+
+// State variables (Dideklarasikan SEKALI dengan let)
+let sudahAbsen = false;
+let labelTerakhir = "";
+let jumlahSama = 0;
+let mulutTerbuka = false;
+let uidRFID = "";
+let mahasiswaRFID = null;
+
+// DOM Elements (Dideklarasikan SEKALI dengan const)
+const statusEl = document.getElementById("status");
+const dotStatus = document.getElementById("dot-status");
+const statusContainer = document.getElementById("status-container");
+const inputRFID = document.getElementById("rfid_uid");
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+
+// --- 1. MENYALAKAN KAMERA ---
+if (video) {
+  navigator.mediaDevices.getUserMedia({
+    video: {
+      width: { ideal: 640 },
+      height: { ideal: 480 },
+      facingMode: "user"
+    }
+  })
+  .then(stream => {
+    // 1. Pasang event handler TERLEBIH DAHULU sebelum memberikan stream
+    video.onloadedmetadata = () => {
+      video.play()
+        .then(() => {
+          if (statusEl && dotStatus && statusContainer) {
+            statusEl.innerHTML = "🟢 Sistem Siap — Silakan Hadapkan Wajah";
+            dotStatus.style.backgroundColor = "#10b981"; // Hijau
+            statusContainer.style.borderColor = "rgba(16, 185, 129, 0.4)";
+            statusContainer.style.color = "#34d399";
+          }
+        })
+        .catch(e => {
+          console.error("Gagal memutar video:", e);
+        });
+    };
     
-    <style>
-        :root {
-            --bg-color: #f8fafc;
-            --card-bg: #ffffff;
-            --text-main: #1e293b;
-            --primary: #3b82f6;
-            --success: #10b981;
-            --warning: #f59e0b;
-            --danger: #ef4444;
-        }
-
-        body {
-            font-family: 'Inter', system-ui, -apple-system, sans-serif;
-            background-color: var(--bg-color);
-            color: var(--text-main);
-            margin: 0;
-            padding: 20px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-        }
-
-        .app-container {
-            width: 100%;
-            max-width: 700px;
-            background: var(--card-bg);
-            padding: 30px;
-            border-radius: 24px;
-            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.05);
-            text-align: center;
-        }
-
-        h1 {
-            font-size: 1.8rem;
-            font-weight: 700;
-            margin-bottom: 8px;
-            color: #0f172a;
-        }
-
-        p.subtitle {
-            color: #64748b;
-            margin-bottom: 24px;
-            font-size: 0.95rem;
-        }
-
-        .viewfinder-wrapper {
-            position: relative;
-            width: 640px;
-            height: 480px;
-            background: #0f172a;
-            border-radius: 16px;
-            overflow: hidden;
-            margin: 0 auto 24px auto;
-        }
-
-        #video, #canvas {
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 640px;
-            height: 480px;
-            transform: scaleX(-1);
-        }
-
-        .status-badge {
-            display: block;
-            padding: 16px 20px;
-            border-radius: 12px;
-            font-size: 1.1rem;
-            font-weight: 600;
-            background: #f1f5f9;
-            border: 1px solid #e2e8f0;
-            margin-top: 15px;
-        }
-
-        .status-loading { background: #eff6ff; color: var(--primary); border-color: #bfdbfe; }
-        .status-action { background: #fffbeb; color: var(--warning); border-color: #fde68a; }
-        .status-verified { background: #ecfdf5; color: var(--success); border-color: #a7f3d0; }
-        .status-error { background: #fef2f2; color: var(--danger); border-color: #fecaca; }
-
-        #rfid-receiver {
-            position: absolute;
-            left: -9999px;
-            opacity: 0;
-        }
-    </style>
-</head>
-<body>
-
-<div class="app-container">
-    <h1>Sistem Absensi Multi-Faktor</h1>
-    <p class="subtitle">Kombinasi Pengenalan Wajah, Liveness Detection, dan Kartu RFID</p>
-    
-    <div class="viewfinder-wrapper">
-        <video id="video" width="640" height="480" autoplay muted playsinline></video>
-        <canvas id="canvas" width="640" height="480"></canvas>
-    </div>
-
-    <div id="status-display" class="status-badge status-loading">
-        ⏳ Menginisialisasi modul sistem...
-    </div>
-</div>
-
-<input type="text" id="rfid-receiver" autocomplete="off">
-
-<script>
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('canvas');
-    const statusDisplay = document.getElementById('status-display');
-    const rfidReceiver = document.getElementById('rfid-receiver');
-
-    // Perbaikan spasi variabel agar tidak crash
-    let isSistemTerkunci = false;
-    let statusLiveness = false;
-    let hitungFrameStabil = 0;
-    let labelWajahTerakhir = "";
-    let labelWajahAktif = "";
-    let faceMatcher = null; 
-
-    function ubahStatus(teks, tipe = '') {
-        if (!statusDisplay) return;
-        statusDisplay.innerText = teks;
-        statusDisplay.className = 'status-badge';
-        if(tipe) statusDisplay.classList.add(`status-${tipe}`);
+    // 2. Baru berikan stream ke elemen video
+    video.srcObject = stream;
+  })
+  .catch(err => {
+    console.error("Gagal mengakses kamera:", err);
+    if (statusEl && dotStatus && statusContainer) {
+      // Menampilkan nama error spesifik agar mudah dilacak (contoh: NotReadableError)
+      statusEl.innerHTML = "❌ Kamera Gagal Diakses (" + err.name + ")";
+      dotStatus.style.backgroundColor = "#ef4444"; // Merah
+      statusContainer.style.borderColor = "rgba(239, 68, 68, 0.4)";
+      statusContainer.style.color = "#f87171";
     }
+  });
+}
+// --- 2. SUARA VOICE SYNTHESIS ---
+function suaraAbsensi(teks) {
+  const s = new SpeechSynthesisUtterance(teks);
+  s.lang = "id-ID";
+  speechSynthesis.cancel();
+  speechSynthesis.speak(s);
+}
 
-    function pastikanRfidFokus() {
-        if (document.activeElement !== rfidReceiver) {
-            rfidReceiver.focus();
-        }
+// --- 3. LOGIKA RFID & AUTO FOCUS ---
+if (inputRFID) {
+  inputRFID.focus();
+
+  // Menjaga input agar selalu fokus setiap 500ms
+  setInterval(() => {
+    if (document.activeElement !== inputRFID) {
+      inputRFID.focus();
     }
-    document.addEventListener('click', () => rfidReceiver.focus());
-    setInterval(pastikanRfidFokus, 1000);
+  }, 500);
 
-    async function bootSistem() {
-        try {
-            ubahStatus("⏳ Memuat AI Wajah dari folder models...", "loading");
-            // Memuat model AI wajah
-            await faceapi.nets.tinyFaceDetector.loadFromUri('./models');
-            await faceapi.nets.faceLandmark68Net.loadFromUri('./models');
-            await faceapi.nets.faceRecognitionNet.loadFromUri('./models');
-
-            ubahStatus("📷 Menyalakan Kamera...", "loading");
-            const stream = await navigator.mediaDevices.getUserMedia({ 
-                video: { width: 640, height: 480, facingMode: "user" } 
-            });
-            video.srcObject = stream;
-        } catch (err) {
-            ubahStatus("❌ Model AI Wajah gagal dimuat! Periksa folder models Anda.", "error");
-            console.error("Detail Error:", err);
-        }
+  // Listener input kartu RFID (Kunci Enter)
+  inputRFID.addEventListener("keyup", e => {
+    if (e.key === "Enter") {
+      uidRFID = inputRFID.value.trim();
+      if (uidRFID !== "") {
+        cekRFID(uidRFID);
+      }
     }
+  });
+}
 
-    async function loopDeteksi() {
-        if (video.paused || video.ended || isSistemTerkunci) {
-            setTimeout(loopDeteksi, 250);
-            return;
-        }
-
-        const dimensiSesuai = { width: video.width, height: video.height };
-        faceapi.matchDimensions(canvas, dimensiSesuai);
-
-        try {
-            const hasilDeteksi = await faceapi
-                .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 256, scoreThreshold: 0.5 }))
-                .withFaceLandmarks()
-                .withFaceDescriptor();
-
-            const ctx = canvas.getContext('2d');
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-            if (!hasilDeteksi) {
-                ubahStatus("📷 Silakan posisikan wajah Anda di depan kamera", "");
-                labelWajahTerakhir = "";
-                hitungFrameStabil = 0;
-                statusLiveness = false;
-                setTimeout(loopDeteksi, 200);
-                return;
-            }
-
-            const hasilDisesuaikan = faceapi.resizeResults(hasilDeteksi, dimensiSesuai);
-            faceapi.draw.drawDetections(canvas, hasilDisesuaikan);
-            faceapi.draw.drawFaceLandmarks(canvas, hasilDisesuaikan);
-
-            const titikWajah = hasilDeteksi.landmarks;
-            const bibirAtasDalam = titikWajah.getMouth()[13];
-            const bibirBawahDalam = titikWajah.getMouth()[19];
-            const celahBibir = Math.abs(bibirAtasDalam.y - bibirBawahDalam.y);
-
-            if (celahBibir > 6) { 
-                statusLiveness = true;
-            }
-
-            labelWajahAktif = "Karyawan Terdeteksi";
-            hitungFrameStabil = 5; 
-
-            if (!statusLiveness) {
-                ubahStatus("👄 Buka mulut sedikit untuk Uji Liveness (Validasi Manusia)", "action");
-            } else {
-                ubahStatus("💳 Wajah Terverifikasi! Silakan tempelkan kartu RFID Anda", "verified");
-            }
-        } catch (e) {
-            console.error("Error saat tracking wajah:", e);
-        }
-
-        setTimeout(loopDeteksi, 100);
+function cekRFID(uid) {
+  fetch("cek_uid.php", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: "uid=" + encodeURIComponent(uid)
+  })
+  .then(res => res.json())
+  .then(data => {
+    console.log("Hasil RFID:", data);
+    if (data.status === "ok") {
+      mahasiswaRFID = data;
+      uidRFID = data.uid;
+      if (statusEl) {
+        statusEl.innerHTML = "✅ RFID : " + data.nama;
+      }
+    } else {
+      mahasiswaRFID = null;
+      if (statusEl) {
+        statusEl.innerHTML = "❌ UID tidak ditemukan";
+      }
     }
+  })
+  .catch(err => {
+    console.error("Gagal verifikasi RFID:", err);
+  });
+}
 
-    video.addEventListener('play', () => {
-        setTimeout(loopDeteksi, 500);
-    });
+// --- 4. ENGINE FACE API & DETEKSI ---
+Promise.all([
+  faceapi.nets.tinyFaceDetector.loadFromUri("models"),
+  faceapi.nets.faceLandmark68Net.loadFromUri("models"),
+  faceapi.nets.faceRecognitionNet.loadFromUri("models")
+]).then(startRecognition);
 
-    rfidReceiver.addEventListener('keypress', async (e) => {
-        if (e.key === 'Enter') {
-            const uidKartu = rfidReceiver.value.trim();
-            rfidReceiver.value = ""; 
+async function startRecognition() {
+  if (!video || !canvas) return;
+  const ctx = canvas.getContext("2d");
+  const labeledDescriptors = [];
 
-            if (isSistemTerkunci || !statusLiveness) return;
+  // Konversi data mahasiswa ke Float32Array untuk FaceAPI
+  if (typeof datamahasiswa !== "undefined" && datamahasiswa) {
+    for (const mahasiswa of datamahasiswa) {
+      if (!mahasiswa.descriptor || mahasiswa.descriptor.length === 0) continue;
 
-            ubahStatus(`🎉 Sukses Absen! UID: ${uidKartu}`, "verified");
-            isSistemTerkunci = true;
+      const descriptors = [];
+      for (const d of mahasiswa.descriptor) {
+        descriptors.push(new Float32Array(d));
+      }
+      labeledDescriptors.push(
+        new faceapi.LabeledFaceDescriptors(mahasiswa.nama, descriptors)
+      );
+    }
+  }
 
-            setTimeout(() => {
-                isSistemTerkunci = false;
-                statusLiveness = false;
-                ubahStatus("📷 Silakan posisikan wajah Anda di depan kamera", "");
-            }, 4000);
-        }
-    });
+  if (labeledDescriptors.length === 0) {
+    console.warn("Tidak ada data wajah mahasiswa yang ter-load.");
+    return;
+  }
 
-    window.onload = bootSistem;
-</script>
+  const faceMatcher = new faceapi.FaceMatcher(labeledDescriptors, 0.45);
 
-</body>
-</html>
+  video.addEventListener("play", () => {
+    setInterval(async () => {
+      const detection = await faceapi
+        .detectSingleFace(
+          video,
+          new faceapi.TinyFaceDetectorOptions({
+            inputSize: 416,
+            scoreThreshold: 0.5
+          })
+        )
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (!detection) {
+        if (statusEl) statusEl.innerHTML = "❌ Tidak ada wajah";
+        labelTerakhir = "";
+        jumlahSama = 0;
+        return;
+      }
+
+      // Deteksi gerakan buka mulut (Liveness Detection)
+      const mouth = detection.landmarks.getMouth();
+      const atas = mouth[13];
+      const bawah = mouth[19];
+      const jarak = Math.abs(bawah.y - atas.y);
+
+      if (jarak > 5) {
+        mulutTerbuka = true;
+      }
+
+      if (!mulutTerbuka) {
+        if (statusEl) statusEl.innerHTML = "🙂 Silakan buka mulut";
+        return;
+      }
+
+      // Pencocokan Wajah dengan Database
+      const hasil = faceMatcher.findBestMatch(detection.descriptor);
+      const box = detection.detection.box;
+
+      ctx.strokeStyle = hasil.distance <= 0.45 ? "lime" : "red";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(box.x, box.y, box.width, box.height);
+
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.fillRect(box.x, box.y - 25, 180, 22);
+
+      ctx.fillStyle = "white";
+      ctx.font = "16px Arial";
+      ctx.fillText(
+        hasil.label + " (" + hasil.distance.toFixed(2) + ")",
+        box.x + 5,
+        box.y - 8
+      );
+
+      if (hasil.label === "unknown" || hasil.distance > 0.45) {
+        labelTerakhir = "";
+        jumlahSama = 0;
+        if (statusEl) statusEl.innerHTML = "❌ Wajah tidak dikenali";
+        return;
+      }
+
+      // Validasi kestabilan deteksi wajah (harus cocok 5x frame berturut-turut)
+      if (hasil.label === labelTerakhir) {
+        jumlahSama++;
+      } else {
+        labelTerakhir = hasil.label;
+        jumlahSama = 1;
+      }
+
+      if (jumlahSama < 5 || !mulutTerbuka || sudahAbsen) {
+        return;
+      }
+
+      // Validasi Kartu RFID dan Wajah
+      if (mahasiswaRFID === null) {
+        if (statusEl) statusEl.innerHTML = "📡 Tempel kartu RFID dahulu";
+        return;
+      }
+
+      if (mahasiswaRFID.nama !== hasil.label) {
+        if (statusEl) statusEl.innerHTML = "❌ RFID dan wajah tidak cocok";
+        suaraAbsensi("RFID dan wajah tidak sesuai");
+        return;
+      }
+
+      // Lakukan penyimpanan absensi
+      sudahAbsen = true;
+
+      fetch("save_absen.php", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: "id=" + mahasiswaRFID.id + "&uid=" + encodeURIComponent(uidRFID)
+      })
+      .then(r => r.text())
+      .then(r => {
+        console.log(r);
+        if (statusEl) statusEl.innerHTML = r;
+        suaraAbsensi("Absensi berhasil");
+        
+        // Reset state untuk antrean absen berikutnya
+        setTimeout(() => {
+          sudahAbsen = false;
+          jumlahSama = 0;
+          labelTerakhir = "";
+          mulutTerbuka = false;
+          uidRFID = "";
+          mahasiswaRFID = null;
+          if (inputRFID) inputRFID.value = "";
+        }, 5000);
+      })
+      .catch(err => {
+        console.error("Gagal simpan absensi:", err);
+        sudahAbsen = false;
+      });
+
+    }, 500);
+  });
+}
